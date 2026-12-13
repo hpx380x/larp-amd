@@ -1,0 +1,677 @@
+//! Which of the host's processors the title runs on.
+//!
+//! The console is uniform: eight cores of one kind with two hardware
+//! threads each, seven of them the title's, which are the fourteen
+//! processors its masks count. The title places its threads by those
+//! numbers with `SetThreadGroupAffinity`, its only placement call (the five
+//! recording threads share 8 to 12). On the console that only keeps groups
+//! of threads apart; it says nothing about which of a host's cores are the
+//! better ones, and a host has kinds: cores with a larger shared cache, or
+//! cores of a faster class.
+//!
+//! `LARP_CORES` says what is done:
+//! - `fast`, the default: the threads that run the title are bound to the
+//!   host's better cores ([`better`]), with the layer's threads that do a
+//!   frame's work beside them, and the title's masks are not passed on: the
+//!   host's scheduler spreads those threads over those cores. Every other
+//!   thread runs on all the processors the process was started with, so
+//!   that compiles and writes do not take processors from the title's
+//!   threads while the others idle: the layer's pipeline workers, its
+//!   writers and watchers, the emulated console units (storage, XMA), and
+//!   the host libraries' threads (the host D3D12's, the card driver's, the
+//!   host's thread pool). The process itself is not bound: a thread's mask
+//!   must lie inside its process's. A new thread starts with its process's
+//!   mask, not its creator's (on Windows; Wine's server does the same), so
+//!   each thread is bound by itself, before it runs anything of its own:
+//!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
+//!   - every thread a title image creates: the title's `CreateThread` is
+//!     this module's, which creates it suspended and binds it ([`CreateThread`]);
+//!   - the layer's threads that run title code (the task queues' workers,
+//!     delayed deliveries and completions, input callbacks, suspend
+//!     routines) as each starts ([`title_thread`]);
+//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
+//!
+//!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
+//!   video library's, for its own threads: one console processor) is not
+//!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
+//!   off those cores, or put it on one processor of them.
+//!
+//!   A thread the card driver starts from the host's own side under Proton
+//!   is not a Windows thread: it takes its creator's mask (Linux), which is
+//!   all of the process's processors unless a bound thread created it. A host
+//!   whose cores are all alike to the process binds nothing.
+//! - `title`: the process is not bound, and a mask of console processors is
+//!   translated: each console processor is one host core, taken in the
+//!   host's order, and the thread may run on every hardware thread of the
+//!   cores its mask names. (The call as it was put the five recording
+//!   threads on two cores and a half on Windows, which numbers a core's two
+//!   hardware threads next to each other: the other hardware thread of a
+//!   recording thread's core busy for 76 to 84% of its running time, kernel
+//!   traces.) A host that cannot give each console processor
+//!   a core of its own gets no placement.
+//! - `free`: nothing is bound and no mask is passed on.
+#![allow(non_snake_case)]
+// Title code calls this through its import table, passing pointers the real
+// API would trust.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::ffi::c_void;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, OnceLock};
+
+use crate::modules::files::host;
+use crate::{HleModule, hle_export};
+
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+/// Processors the console gives a title, numbered from 0.
+const CONSOLE_PROCESSORS: usize = 14;
+
+/// Why the host has no core for each console processor.
+#[derive(Clone, Copy)]
+enum NoCores {
+    /// The host would not describe its cores.
+    NotTold,
+    /// Its processors are in more than one group: a thread's mask names
+    /// processors of one group only.
+    Groups,
+    /// It has this many cores of its fastest kind, fewer than the console
+    /// has processors.
+    Few(usize),
+}
+
+/// The host's cores of its fastest kind in the host's order, as the mask of
+/// each core's processors: the first [`CONSOLE_PROCESSORS`] of them, one
+/// for each console processor.
+fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    static CORES: OnceLock<Result<[u64; CONSOLE_PROCESSORS], NoCores>> = OnceLock::new();
+    CORES.get_or_init(|| {
+        let cores = host_cores();
+        match &cores {
+            Ok(cores) => tracing::info!(
+                "thread placement: a console processor is a host core; console processors 0 to {} are the host's \
+                 processors {}",
+                CONSOLE_PROCESSORS - 1,
+                cores.iter().map(|&core| listed(core)).collect::<Vec<_>>().join(", ")
+            ),
+            Err(why) => tracing::info!(
+                "thread placement: the host has no core for each of the console's {CONSOLE_PROCESSORS} processors \
+                 ({}); the title's placement of its threads is not passed on",
+                match why {
+                    NoCores::NotTold => "it would not describe its cores".to_owned(),
+                    NoCores::Groups => "its processors are in more than one group".to_owned(),
+                    NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
+                }
+            ),
+        }
+        cores
+    })
+}
+
+/// `RelationProcessorCore`.
+const CORE: u32 = 0;
+/// `RelationCache`.
+const CACHE: u32 = 2;
+
+/// The host's description of itself by `relation`
+/// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
+fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
+    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
+    let mut len = 0u32;
+    describe(relation, std::ptr::null_mut(), &mut len);
+    // (In 8-byte words: the entries hold 8-byte masks.)
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    if len == 0 || describe(relation, words.as_mut_ptr().cast(), &mut len) == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    let mut entries = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let size = word(&bytes, at + 4, 4) as usize;
+        if size < 8 || at + size > bytes.len() {
+            return None;
+        }
+        if word(&bytes, at, 4) as u32 == relation {
+            entries.push(bytes[at..at + size].to_vec());
+        }
+        at += size;
+    }
+    Some(entries)
+}
+
+/// The `n` bytes of `bytes` at `at` as a number.
+fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
+    bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
+}
+
+/// The host's cores: of each, its efficiency class and its processors.
+fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
+    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
+    /// relationship and size, flags, efficiency class, 20 reserved bytes,
+    /// the group count at 30, the group's mask at 32 and its number at 40.
+    const ENTRY: usize = 48;
+    let mut found = Vec::new();
+    for entry in described(CORE).ok_or(NoCores::NotTold)? {
+        if entry.len() < ENTRY {
+            return Err(NoCores::NotTold);
+        }
+        if word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
+            return Err(NoCores::Groups);
+        }
+        found.push((entry[9], word(&entry, 32, 8)));
+    }
+    Ok(found)
+}
+
+/// The host's better cores, as a mask of their processors: of its cores of
+/// the fastest class, those under the largest third-level cache where the
+/// sizes of those caches differ (a processor with the stacked cache on one
+/// half of its cores), else all of that class. `None` where the host does
+/// not describe its cores or has several processor groups.
+fn better() -> Option<u64> {
+    /// A cache's entry: its level at 8, its size at 12, its processors'
+    /// mask at 40 and their group at 48.
+    const ENTRY: usize = 56;
+    let cores = classed_cores().ok()?;
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    // (size, the processors under it) of each third-level cache over them.
+    let caches: Vec<(u64, u64)> = described(CACHE)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+        .filter(|cache| cache.1 & fast != 0)
+        .collect();
+    let largest = caches.iter().map(|cache| cache.0).max();
+    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    Some(if under & fast != 0 { under & fast } else { fast })
+}
+
+/// What `LARP_CORES` asks for (the module's text).
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Fast,
+    Title,
+    Free,
+    /// Split-CCX placement for dual-CCX Ryzen CPUs (e.g. Ryzen 7 2700X Zen+):
+    /// keeps the title's task workers (console 0-7) on CCX0 and the render
+    /// recording threads (console 8-12) together with `larp`'s frame threads
+    /// on CCX1 so they share one L3 cache without cross-CCX Infinity Fabric
+    /// latency.
+    Ccx,
+}
+
+/// The mode, read when first asked ([`start`]).
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("title") => Mode::Title,
+            Ok("free") => Mode::Free,
+            Ok("ccx") => Mode::Ccx,
+            Ok("fast") | Err(_) => Mode::Fast,
+            Ok(other) => {
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title, free and ccx; fast is used");
+                Mode::Fast
+            }
+        };
+        if mode == Mode::Free {
+            tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
+        }
+        mode
+    })
+}
+
+/// The two L3 cache domains (CCXs) within the process's affinity mask, if the
+/// host exposes two or more distinct L3 caches in processor group 0 (such as
+/// Ryzen 1000/2000/3000 dual-CCX parts).
+fn ccx_domains() -> Option<[u64; 2]> {
+    static CCX: OnceLock<Option<[u64; 2]>> = OnceLock::new();
+    *CCX.get_or_init(|| {
+        const ENTRY: usize = 56;
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            tracing::warn!("thread placement: LARP_CORES=ccx could not read process affinity; nothing is bound");
+            return None;
+        }
+        let allowed = allowed as u64;
+        let mut domains: Vec<u64> = described(CACHE)
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+            .map(|entry| word(entry, 40, 8) & allowed)
+            .filter(|&mask| mask != 0)
+            .collect();
+        domains.sort_unstable_by_key(|mask| mask.trailing_zeros());
+        domains.dedup();
+        if domains.len() < 2 {
+            tracing::info!(
+                "thread placement: LARP_CORES=ccx found {} L3 domain(s); falling back to free placement",
+                domains.len()
+            );
+            return None;
+        }
+        let pair = [domains[0], domains[1]];
+        tracing::info!(
+            ccx0 = listed(pair[0]),
+            ccx1 = listed(pair[1]),
+            "thread placement: LARP_CORES=ccx active: task workers (console 0-7) -> CCX0, recording (8-12) + frame threads -> CCX1"
+        );
+        Some(pair)
+    })
+}
+
+/// Reads the mode and, in [`Mode::Fast`], which processors threads are
+/// bound to, and has the layer's frame threads bound and raised as they
+/// start ([`frame_thread`]). Called once, before any title code runs.
+pub fn start() {
+    larp_gpu::on_frame_thread(frame_thread);
+    if mode() == Mode::Ccx {
+        let _ = ccx_domains();
+    } else if bound_to().is_some() {
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::on_report(report);
+    }
+}
+
+/// The processors the title's threads and the layer's frame threads are
+/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+/// within the process's processors, where they are fewer than those;
+/// otherwise none, and nothing is bound.
+fn bound_to() -> Option<usize> {
+    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
+    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+}
+
+fn chosen() -> Option<usize> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    }
+    let Some(better) = better() else {
+        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        return None;
+    };
+    // (Inside what the process was started with.)
+    let wanted = better & allowed as u64;
+    if wanted == 0 || wanted == allowed as u64 {
+        tracing::info!(
+            processors = listed(allowed as u64),
+            "thread placement: the host's cores are all alike to the process; nothing is bound"
+        );
+        return None;
+    }
+    tracing::info!(
+        bound = listed(wanted),
+        free = listed(allowed as u64),
+        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+         libraries' threads) runs on all of the process's processors"
+    );
+    Some(wanted as usize)
+}
+
+/// Whose a bound thread is.
+#[derive(Clone, Copy)]
+enum Side {
+    Title,
+    Layer,
+}
+
+/// Threads bound so far: the title's, the layer's frame threads; and binds
+/// the host refused.
+static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    let Some(mask) = bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(thread, mask) == 0 {
+        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+            );
+        }
+        return;
+    }
+    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+fn current_thread() -> *mut c_void {
+    host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+}
+
+/// Binds the calling thread, one that runs title code, where the title's
+/// threads run (the module's text). Called first by such a thread.
+pub fn title_thread() {
+    bind(current_thread(), Side::Title);
+}
+
+/// [`title_thread`] for a thread of the layer's that does a frame's work
+/// (`larp_gpu::on_frame_thread`), which is also raised to the priority the
+/// recording threads are given ([`raise_frame_thread`]).
+fn frame_thread() {
+    if mode() == Mode::Ccx {
+        if let Some([_, ccx1]) = ccx_domains() {
+            let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+            if set(current_thread(), ccx1 as usize) != 0 {
+                BOUND_THREADS[Side::Layer as usize].fetch_add(1, Relaxed);
+            }
+        }
+    } else {
+        bind(current_thread(), Side::Layer);
+    }
+    raise_frame_thread();
+}
+
+/// The calling frame thread of the layer's (the relay, its helper and the
+/// lander, the shadow refresh workers, the texture thread, the frame pacer)
+/// is raised to the priority of the title's task workers and recording
+/// threads (highest), with [`recording_on`]: the render thread's chain waits
+/// on them, and at normal priority, under some two dozen threads of the
+/// title's raised above it, one runnable can wait for a processor while
+/// that chain waits on it.
+fn raise_frame_thread() {
+    if !recording_on() {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(current_thread(), PRIORITY_HIGHEST) == 0 {
+        if RAISED[1].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "frame threads: the host refused to raise one's priority");
+        }
+        return;
+    }
+    if RAISED[2].fetch_add(1, Relaxed) == 0 {
+        tracing::info!("frame threads: the layer's raised to the title's task workers' priority (highest) as each starts");
+    }
+}
+
+/// The report's line, when threads were bound since the last one.
+#[cfg(feature = "diagnostics")]
+fn report() {
+    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said == now {
+        return;
+    }
+    *said = now;
+    tracing::debug!(
+        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+         {} binds refused",
+        now[0],
+        now[1],
+        now[2]
+    );
+}
+
+/// `CREATE_SUSPENDED`.
+const CREATE_SUSPENDED: u32 = 4;
+
+/// A title image's new thread, bound where the title's threads run (the
+/// module's text) before it runs: created suspended, bound, then let go
+/// unless the title asked for it suspended.
+pub extern "system" fn CreateThread(
+    attributes: *const c_void,
+    stack: usize,
+    start: *const c_void,
+    parameter: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> *mut c_void {
+    let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    if bound_to().is_none() {
+        return create(attributes, stack, start, parameter, flags, id);
+    }
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    if thread.is_null() {
+        return thread;
+    }
+    bind(thread, Side::Title);
+    if flags & CREATE_SUSPENDED == 0 {
+        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    }
+    thread
+}
+
+/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
+/// module's text; the answer is the mask the thread is taken to have, the
+/// better cores); in the other modes the host's call as it is.
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    match bound_to() {
+        Some(bound) => {
+            SAID.call_once(|| {
+                tracing::debug!(
+                    asked = listed(mask as u64),
+                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+                )
+            });
+            bound
+        }
+        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+    }
+}
+
+fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+    // (efficiency class, the core's processors)
+    let found = classed_cores()?;
+    // On a host with two kinds of core, the faster kind (the higher class).
+    let fastest = found.iter().map(|core| core.0).max().ok_or(NoCores::NotTold)?;
+    let mut masks: Vec<u64> = found.iter().filter(|core| core.0 == fastest && core.1 != 0).map(|core| core.1).collect();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() < CONSOLE_PROCESSORS {
+        return Err(NoCores::Few(masks.len()));
+    }
+    Ok(std::array::from_fn(|k| masks[k]))
+}
+
+/// The processors of `mask` as text: "8-12", "0-7, 13".
+fn listed(mask: u64) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < 64 {
+        if mask >> n & 1 == 0 {
+            n += 1;
+            continue;
+        }
+        let first = n;
+        while n < 64 && mask >> n & 1 == 1 {
+            n += 1;
+        }
+        out.push(if n - 1 == first { format!("{first}") } else { format!("{first}-{}", n - 1) });
+    }
+    out.join(", ")
+}
+
+/// What the layer does with a mask the title places a thread with, in
+/// [`Mode::Title`].
+enum Placed {
+    /// A mask of console processors: these host processors.
+    Host(u64),
+    /// A mask of console processors on a host with no core for each: the
+    /// thread is not placed.
+    Dropped,
+    /// Not console processors (no processor, or one past the console's:
+    /// the title's mask of "all", which it makes from the host's own
+    /// count): to the host as it is.
+    AsItIs,
+}
+
+fn placed(mask: u64) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    match cores() {
+        Ok(cores) => Placed::Host(
+            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
+        ),
+        Err(_) => Placed::Dropped,
+    }
+}
+
+/// Says each mask of console processors the title places threads with once,
+/// with what became of it.
+fn said(mask: u64, host: Option<u64>, done: bool) {
+    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.contains(&mask) {
+        return;
+    }
+    said.push(mask);
+    match host {
+        Some(host) => tracing::debug!(
+            console = listed(mask),
+            host = listed(host),
+            accepted = done,
+            "thread placement: the title places a thread on console processors; it runs on the host's"
+        ),
+        None => tracing::debug!(console = listed(mask), "thread placement: the title places a thread on console processors; not passed on"),
+    }
+}
+
+/// The console processors the title keeps its task workers on (0 to 7).
+const TASK_WORKER_PROCESSORS: u64 = 0x00FF;
+
+/// The console processors the title keeps its recording threads on (the
+/// render phases' workers; `apps/larp/src/subrender.rs`), apart from its
+/// task workers (0 to 7).
+const RECORDING_PROCESSORS: u64 = 0x1F00;
+
+/// Maps a console processor mask onto CCX0 (task workers) or CCX1 (recording
+/// threads) when `LARP_CORES=ccx` is active on a dual-CCX CPU.
+fn placed_ccx(mask: u64) -> Placed {
+    let Some([ccx0, ccx1]) = ccx_domains() else {
+        return Placed::Dropped;
+    };
+    if mask == 0 {
+        return Placed::Dropped;
+    }
+    if mask & !RECORDING_PROCESSORS == 0 {
+        return Placed::Host(ccx1);
+    }
+    if mask & !TASK_WORKER_PROCESSORS == 0 {
+        return Placed::Host(ccx0);
+    }
+    Placed::Dropped
+}
+
+/// `THREAD_PRIORITY_HIGHEST`.
+const PRIORITY_HIGHEST: i32 = 2;
+
+/// Recording threads raised so far ([`recording_priority`]), raises the host
+/// refused, and the layer's frame threads raised ([`raise_frame_thread`]).
+static RAISED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether threads are raised ([`recording_priority`], [`raise_frame_thread`]):
+/// unless `LARP_RECORD_PRIORITY=off`.
+fn recording_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(std::env::var("LARP_RECORD_PRIORITY").as_deref().map(str::trim), Ok("off" | "0"));
+        if !on {
+            tracing::info!("recording and frame threads: LARP_RECORD_PRIORITY=off; their priority is as made");
+        }
+        on
+    })
+}
+
+/// A thread the title places on its recording processors alone is raised to
+/// the priority of its task workers (highest; the recording threads are
+/// normal): on the console the two kinds run on processors of their own,
+/// and the priorities between them never meet; on a host they share cores,
+/// and the next frame's task workers, started while a frame's render phases
+/// are recorded, took the cores from the recording threads, which wait on
+/// the render thread's chain (kernel traces: a quarter of the recording
+/// threads' time runnable without a processor). `LARP_RECORD_PRIORITY=off`
+/// leaves them as the title has them.
+fn recording_priority(thread: *mut c_void, mask: u64) {
+    if !recording_on() || mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, PRIORITY_HIGHEST) == 0 {
+        if RAISED[1].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "recording threads: the host refused to raise one's priority");
+        }
+        return;
+    }
+    if RAISED[0].fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            "recording threads: raised to the task workers' priority (highest) as the title places each on its \
+             recording processors (LARP_RECORD_PRIORITY=off leaves them)"
+        );
+    }
+}
+
+/// The title's placement of a thread: not passed on, or translated from the
+/// console's processors to the host's, by the mode (the module's text). A
+/// recording thread is raised ([`recording_priority`]).
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    if affinity.is_null() {
+        return set(thread, affinity, previous);
+    }
+    // SAFETY: the title passes a `GROUP_AFFINITY`.
+    let asked = unsafe { affinity.read_unaligned() };
+    recording_priority(thread, asked.mask as u64);
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Ccx => placed_ccx(asked.mask as u64),
+        Mode::Fast | Mode::Free => Placed::Dropped,
+    };
+    match placed {
+        Placed::AsItIs => set(thread, affinity, previous),
+        Placed::Host(mask) => {
+            // (The group as the title has it: it reads the thread's own
+            // first, and the cores are all of group 0.)
+            let host = GroupAffinity { mask: mask as usize, ..asked };
+            let done = set(thread, &host, previous);
+            said(asked.mask as u64, Some(mask), done != 0);
+            done
+        }
+        Placed::Dropped => {
+            said(asked.mask as u64, None, true);
+            if previous.is_null() {
+                return 1;
+            }
+            // What the thread has, as the call would have told it.
+            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+            get(thread, previous)
+        }
+    }
+}
+
+pub(crate) fn module() -> HleModule {
+    HleModule {
+        name: "placement",
+        dlls: &[
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processtopology-*",
+            "api-ms-win-core-processthreads-*",
+        ],
+        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
